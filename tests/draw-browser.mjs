@@ -1,10 +1,10 @@
 // Run against an isolated local production server, never the live event.
-// BINGO_BROWSER_URL=http://127.0.0.1:3301 node tests/draw-browser.mjs
+// BINGO_BROWSER_URL=http://127.0.0.1:8787 node tests/draw-browser.mjs
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
-const base = process.env.BINGO_BROWSER_URL || "http://127.0.0.1:3301";
+const base = process.env.BINGO_BROWSER_URL || "http://127.0.0.1:8787";
 assert.ok(["127.0.0.1", "localhost"].includes(new URL(base).hostname));
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || "/usr/bin/chromium",
@@ -19,6 +19,15 @@ async function page(path, viewport, reducedMotion = "no-preference") {
       const nativeNow = Date.now.bind(Date);
       Date.now = () => nativeNow() + 3600000; // A host with a skewed system clock.
     });
+  assert.ok(
+    process.env.BINGO_TEST_PASSWORD,
+    "Set BINGO_TEST_PASSWORD for the local Worker",
+  );
+  if (path === "/host")
+    await context.addInitScript(
+      (password) => sessionStorage.setItem("bingoex:hostPassword", password),
+      process.env.BINGO_TEST_PASSWORD,
+    );
   const p = await context.newPage();
   p.on("pageerror", (e) => errors.push(e.message));
   await p.goto(base + path);
