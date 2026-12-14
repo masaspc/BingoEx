@@ -4,11 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
-    "install:all": "cd client && npm ci && cd ../server && npm ci",
-    "build": "cd client && npm run build",
-    "start": "NODE_ENV=production node server/index.js",
-    "dev:server": "cd server && node --watch index.js",
-    "dev:client": "cd client && npm run dev"
+    "install:all": "npm ci && npm ci --prefix client",
+    "build": "npm run build --prefix client",
+    "dev": "npm run build && wrangler dev --local",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "check:worker": "npm run build && wrangler deploy --dry-run",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
   }
 }

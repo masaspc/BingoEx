@@ -1,17 +1,61 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createRequire } from "node:module";
-import net from "node:net";
 import { once } from "node:events";
+import net from "node:net";
+import { connection } from "../client/src/connection.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, afterEach, before, beforeEach, test } from "node:test";
 
-// Reuse the application's client dependency without adding a test package.
-const require = createRequire(
-  new URL("../client/package.json", import.meta.url),
-);
-const { io } = require("socket.io-client");
-const cwd = new URL("..", import.meta.url);
+const password = "isolated-test";
+let storage;
+async function start() {
+  const reservation = net.createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const port = reservation.address().port;
+  reservation.close();
+  await once(reservation, "close");
+  url = "http://127.0.0.1:" + port;
+  server = spawn(
+    process.execPath,
+    [
+      "node_modules/wrangler/bin/wrangler.js",
+      "dev",
+      "--local",
+      "--ip",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--persist-to",
+      storage,
+      "--var",
+      "HOST_PASSWORD:" + password,
+    ],
+    {
+      env: {
+        ...process.env,
+        XDG_CONFIG_HOME: storage,
+        WRANGLER_SEND_METRICS: "false",
+        WRANGLER_LOG_PATH: storage + "/dev.log",
+      },
+      stdio: ["ignore", "ignore", "inherit"],
+    },
+  );
+  for (let i = 0; i < 150 && server.exitCode === null; i++) {
+    if ((await fetch(url + "/api/health").catch(() => null))?.ok) return;
+    await delay(100);
+  }
+  throw new Error("Wrangler startup failed");
+}
+async function stop() {
+  if (server && server.exitCode === null) {
+    const stopped = once(server, "exit");
+    server.kill("SIGTERM");
+    await stopped;
+  }
+}
 const sockets = new Set();
 let server;
 let url;
@@ -19,9 +63,10 @@ let host;
 
 function waitForEvent(target, event, predicate = () => true, timeout = 6000) {
   return new Promise((resolve, reject) => {
+    const origin = new Error("Timed out waiting for " + event);
     const timer = setTimeout(() => {
       target.off(event, handler);
-      reject(new Error(`Timed out waiting for ${event}`));
+      reject(origin);
     }, timeout);
     const handler = (value) => {
       if (!predicate(value)) return;
@@ -47,11 +92,7 @@ async function action(
 }
 
 async function connect() {
-  const socket = io(url, {
-    autoConnect: false,
-    reconnection: false,
-    transports: ["websocket"],
-  });
+  const socket = connection(url.replace("http:", "ws:") + "/ws", false);
   sockets.add(socket);
   const pending = waitForEvent(socket, "connect");
   socket.connect();
@@ -88,7 +129,7 @@ async function configureGame(names = ["景品"]) {
 }
 
 async function hostSnapshot() {
-  return action(host, "host:join", {}, "host:update");
+  return action(host, "host:join", { password }, "host:update");
 }
 
 async function displaySnapshot(viewer, predicate) {
@@ -103,50 +144,8 @@ async function displaySnapshot(viewer, predicate) {
 }
 
 before(async () => {
-  const reservation = net.createServer();
-  reservation.listen(0, "127.0.0.1");
-  await once(reservation, "listening");
-  const port = reservation.address().port;
-  await new Promise((resolve, reject) =>
-    reservation.close((error) => (error ? reject(error) : resolve())),
-  );
-  url = `http://127.0.0.1:${port}`;
-  server = spawn(process.execPath, ["server/index.js"], {
-    cwd,
-    // An isolated test server never reads or changes the running event's state.
-    env: {
-      ...process.env,
-      PORT: String(port),
-      NODE_ENV: "test",
-      HOST_PASSWORD: "",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`Server startup timed out: ${output}`)),
-      6000,
-    );
-    server.stdout.on("data", (chunk) => {
-      output += chunk;
-      if (output.includes("BingoEx server listening")) {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-    server.stderr.on("data", (chunk) => {
-      output += chunk;
-    });
-    server.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    server.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Server exited with code ${code}: ${output}`));
-    });
-  });
+  storage = await mkdtemp(tmpdir() + "/bingo-");
+  await start();
   const health = await fetch(`${url}/api/health`).then((response) =>
     response.json(),
   );
@@ -159,7 +158,7 @@ before(async () => {
 
 beforeEach(async () => {
   host = await connect();
-  await action(host, "host:join", {}, "host:authOk");
+  await action(host, "host:join", { password }, "host:authOk");
   await action(
     host,
     "host:reset",
@@ -176,11 +175,8 @@ afterEach(() => {
 });
 
 after(async () => {
-  if (server && server.exitCode === null && server.signalCode === null) {
-    const exited = once(server, "exit");
-    server.kill("SIGTERM");
-    await exited;
-  }
+  await stop();
+  await rm(storage, { recursive: true, force: true });
 });
 
 test("two queued fresh joins on one socket create one identity and one card", async () => {
@@ -433,7 +429,8 @@ test(
       !hasBingo(firstJoined.card, drawnNumbers) ||
       !hasBingo(secondJoined.card, drawnNumbers)
     ) {
-      await delay(700); // Preserve the result-emphasis lock before the next draw.
+      if (drawnNumbers.length)
+        await waitForEvent(host, "host:update", (s) => !s.draw);
       const updated = await action(
         host,
         "host:draw",
@@ -472,7 +469,7 @@ test(
     assert.deepEqual(restored.won, secondPrize);
 
     // A final claim based on already committed numbers cancels an ongoing draw.
-    await delay(700);
+    await waitForEvent(host, "host:update", (s) => !s.draw);
     await action(host, "host:draw", undefined, "host:update", host, (s) =>
       Boolean(s.draw),
     );
@@ -529,7 +526,7 @@ test("shared draw hides the result, locks every host and recovers late/reconnect
   await displaySnapshot(displayA);
   await displaySnapshot(displayB);
   const otherHost = await connect();
-  await action(otherHost, "host:join", {}, "host:update");
+  await action(otherHost, "host:join", { password }, "host:update");
   const startA = waitForEvent(displayA, "display:update", (s) =>
     Boolean(s.draw),
   );
@@ -636,3 +633,82 @@ test("reset and setup interruption cancel pending results and timers", async () 
     assert.equal(snapshot.draw, null);
   }
 });
+
+test("wrong host password cannot change the game", async () => {
+  const viewer = await connect();
+  await action(viewer, "host:join", { password: "wrong" }, "host:authFailed");
+  await action(viewer, "host:setPrizeCount", { count: 7 }, "error:message");
+  assert.equal((await hostSnapshot()).phase, "setup");
+});
+
+test("a restart during a draw restores the card and commits exactly once", async () => {
+  const player = await connect();
+  const joined = await joinPlayer(player);
+  await configureGame();
+  const pending = await action(
+    host,
+    "host:draw",
+    {},
+    "host:update",
+    host,
+    (s) => !!s.draw,
+  );
+  host.disconnect();
+  player.disconnect();
+  await stop();
+  await delay(Math.max(0, pending.draw.endsAt - Date.now() + 100));
+  await start();
+  host = await connect();
+  const restored = await hostSnapshot();
+  assert.equal(restored.phase, "playing");
+  assert.equal(restored.draw, null);
+  assert.deepEqual(restored.drawnNumbers, [restored.lastDrawn]);
+  assert.ok(restored.lastDrawn >= 1 && restored.lastDrawn <= 75);
+  const reconnect = await connect();
+  assert.deepEqual(await joinPlayer(reconnect, credentials(joined)), joined);
+  await action(
+    host,
+    "host:reset",
+    {},
+    "host:update",
+    host,
+    (s) => s.phase === "setup",
+  );
+  await stop();
+  await start();
+  host = await connect();
+  const empty = await hostSnapshot();
+  assert.deepEqual(empty.players, []);
+  assert.deepEqual(empty.drawnNumbers, []);
+});
+
+test(
+  "300 connected players receive the same draw",
+  { skip: !process.env.BINGO_LOAD },
+  async () => {
+    await configureGame();
+    const players = [];
+    for (let i = 0; i < 300; i += 20) {
+      const batch = await Promise.all(
+        Array.from({ length: 20 }, () => connect()),
+      );
+      await Promise.all(batch.map((p) => joinPlayer(p)));
+      players.push(...batch);
+    }
+    await action(
+      host,
+      "host:join",
+      { password },
+      "host:update",
+      host,
+      (s) => s.players.length === 300,
+    );
+    const updates = players.map((p) =>
+      waitForEvent(p, "state:update", (s) => s.draw?.revealed, 12000),
+    );
+    host.emit("host:draw");
+    const results = await Promise.all(updates);
+    assert.equal(new Set(results.map((s) => s.lastDrawn)).size, 1);
+    assert.ok(results.every((s) => s.drawnNumbers.length === 1));
+  },
+);

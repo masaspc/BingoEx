@@ -1,0 +1,14 @@
+{
+  "name": "bingoex",
+  "main": "server/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./client/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/ws", "/api/*"],
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "GAME", "class_name": "BingoGame" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BingoGame"] }],
+}
